@@ -1,0 +1,56 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: azdevops-scaledjob
+  namespace: devops-agents
+spec:
+  jobTargetRef:
+    template:
+      metadata:
+        labels:
+          app: azdevops-build-agent
+          azure.workload.identity/use: "true"
+      spec:
+        serviceAccountName: devops-agent-sa
+        containers:
+        - name: agent
+          image: <YOUR_ACR>.azurecr.io/azdevops-agent:latest
+          env:
+          - name: AZP_AGENT_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          - name: AZP_POOL
+            value: "SelfHosted-Linux-Pool"
+          - name: AZP_URL
+            value: "https://dev.azure.com/<YOUR_ORG>"
+          volumeMounts:
+          - name: agent-workspace
+            mountPath: /mnt/agent-workspace
+        volumes:
+        - name: agent-workspace
+          persistentVolumeClaim:
+            claimName: pvc-agent-workspace
+        tolerations:
+          - key: os
+            operator: Equal
+            value: linux
+            effect: NoSchedule
+        nodeSelector:
+          kubernetes.io/os: linux
+        restartPolicy: OnFailure
+  pollingInterval: 30
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  scalingStrategy:
+    strategy: "default"
+  triggers:
+    - type: azure-pipelines
+      metadata:
+        organizationURL: "https://dev.azure.com/<YOUR_ORG>"
+        poolName: "SelfHosted-Linux-Pool"
+        targetPipelinesQueueLength: "1"
+      authenticationRef:
+        name: azdevops-trigger-auth

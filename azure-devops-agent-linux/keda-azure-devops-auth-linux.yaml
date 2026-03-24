@@ -1,0 +1,13 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: azdevops-trigger-auth
+  namespace: devops-agents
+spec:
+  podIdentity:
+    provider: azure-workload
+    identityId: "<YOUR_UAMI_CLIENT_ID>"
+  configMapTargetRef:
+    - parameter: organizationURL
+      name: azdevops-config
+      key: organizationURL

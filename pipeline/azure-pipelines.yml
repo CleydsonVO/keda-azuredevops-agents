@@ -1,0 +1,120 @@
+# Pipeline CI - Build e Push de Imagens
+# Esta pipeline faz build e push da imagem Docker e opcionalmente recria os agentes no AKS
+
+trigger: none
+
+parameters:
+- name: substituirPods
+  displayName: 'Substituir pods em execução pela nova imagem?'
+  type: boolean
+  default: false
+
+variables:
+  - group: <YOUR_VARIABLE_GROUP>
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: azureServiceConnection
+    value: '<YOUR_SERVICE_CONNECTION>'
+  - name: containerRegistry
+    value: '$(CONTAINER_REGISTRY_NAME)'
+  - name: imageRepositoryLinux
+    value: 'azdevops-agent'
+  - name: dockerfilePathLinux
+    value: 'azure-devops-agent-linux/Docker/Dockerfile'
+  - name: tag
+    value: '$(Build.BuildId)'
+
+stages:
+- stage: BuildAndPush
+  displayName: 'Build and Push Docker Images'
+  jobs:
+   - job: BuildLinuxImage
+     displayName: 'Build Linux Agent Image'
+     pool:
+       vmImage: 'ubuntu-latest'
+     steps:
+     - task: AzureCLI@2
+       displayName: 'Build and Push Linux Agent Image'
+       inputs:
+         azureSubscription: $(azureServiceConnection)
+         scriptType: 'bash'
+         scriptLocation: 'inlineScript'
+         inlineScript: |
+           # Login no Azure Container Registry
+           az acr login --name $(containerRegistry)
+
+           # Build da imagem Linux
+           docker build -t $(containerRegistry).azurecr.io/$(imageRepositoryLinux):$(tag) \
+             -t $(containerRegistry).azurecr.io/$(imageRepositoryLinux):latest \
+             -f $(dockerfilePathLinux) \
+             azure-devops-agent-linux/Docker
+
+           # Push da imagem Linux
+           docker push $(containerRegistry).azurecr.io/$(imageRepositoryLinux):$(tag)
+           docker push $(containerRegistry).azurecr.io/$(imageRepositoryLinux):latest
+
+           echo "Imagem Linux construída e enviada com sucesso!"
+           echo "Tags: $(tag), latest"
+
+- stage: RolloutAgents
+  displayName: 'Substituir Pods no AKS'
+  dependsOn: BuildAndPush
+  condition: and(succeeded(), eq('${{ parameters.substituirPods }}', true))
+  jobs:
+  - job: RolloutLinuxAgents
+    displayName: 'Recriar Jobs dos Agentes Linux'
+    pool:
+      name: 'SelfHosted-Linux-Pool'
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Instalar kubectl/kubelogin e recriar jobs dos agentes'
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          # Instala kubectl e kubelogin no diretório corrente (evita necessidade de sudo)
+          az aks install-cli \
+            --install-location ./kubectl \
+            --kubelogin-install-location ./kubelogin \
+            --only-show-errors
+          chmod +x ./kubectl ./kubelogin
+          export PATH="$PATH:$(pwd)"
+
+          echo "kubectl: $(./kubectl version --client --short 2>/dev/null || ./kubectl version --client)"
+
+          # Obtém credenciais do AKS e converte para autenticação via Azure CLI
+          az aks get-credentials \
+            --resource-group $(AKS_RESOURCE_GROUP) \
+            --name $(AKS_CLUSTER_NAME) \
+            --overwrite-existing
+          kubelogin convert-kubeconfig -l azurecli
+
+          # Pod e job atuais (este agente está rodando aqui — não pode se deletar)
+          CURRENT_POD=$HOSTNAME
+          CURRENT_JOB=$(kubectl get pod "$CURRENT_POD" -n $(AKS_NAMESPACE_LINUX) \
+            -o jsonpath='{.metadata.labels.job-name}' 2>/dev/null || echo "")
+
+          echo "Estado antes da substituição:"
+          kubectl get jobs,pods -n $(AKS_NAMESPACE_LINUX) -l app=azure-devops-agent-job-linux
+
+          echo "Preservando pod atual: $CURRENT_POD (job: $CURRENT_JOB)"
+
+          # Deleta todos os jobs exceto o que está rodando este agente
+          kubectl get jobs -n $(AKS_NAMESPACE_LINUX) -l app=azure-devops-agent-job-linux -o name | \
+            grep -v "$CURRENT_JOB" | \
+            xargs -r kubectl delete -n $(AKS_NAMESPACE_LINUX) --ignore-not-found=true
+
+          # Deleta todos os pods exceto o atual (cascata dos jobs já resolve, mas garante os órfãos)
+          kubectl get pods -n $(AKS_NAMESPACE_LINUX) -l app=azure-devops-agent-job-linux -o name | \
+            grep -v "$CURRENT_POD" | \
+            xargs -r kubectl delete -n $(AKS_NAMESPACE_LINUX) --ignore-not-found=true
+
+          echo "Concluído. O pod atual ($CURRENT_POD) entrará em Completed ao fim deste job."
+          echo "O KEDA recriará os demais agentes com a nova imagem em até 30s."
+
+          # Aguarda o KEDA recriar os jobs (pollingInterval=30s)
+          sleep 35
+
+          echo "Estado após recriação:"
+          kubectl get jobs,pods -n $(AKS_NAMESPACE_LINUX) -l app=azure-devops-agent-job-linux

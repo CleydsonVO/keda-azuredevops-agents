@@ -1,0 +1,10 @@
+# Arquivos locais com valores reais (nunca commitar)
+*.env
+.env.*
+secrets/
+kubeconfig
+*.kubeconfig
+
+# Arquivos temporários
+*.tmp
+*.log

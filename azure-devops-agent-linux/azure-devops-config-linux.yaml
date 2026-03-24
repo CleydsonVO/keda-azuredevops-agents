@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: azdevops-config
+  namespace: devops-agents
+data:
+  organizationURL: "https://dev.azure.com/<YOUR_ORG>"

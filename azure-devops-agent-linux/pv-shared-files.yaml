@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-agent-workspace
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions:
+    - dir_mode=0777
+    - file_mode=0777
+    - uid=0
+    - gid=0
+    - mfsymlinks
+    - nobrl
+    - vers=3.1.1
+  csi:
+    driver: file.csi.azure.com
+    readOnly: false
+    volumeHandle: pv-agent-workspace-<YOUR_STORAGE_ACCOUNT>
+    volumeAttributes:
+      storageAccount: <YOUR_STORAGE_ACCOUNT>
+      shareName: agent-workspace
+      server: <YOUR_STORAGE_ACCOUNT>.file.core.windows.net
+      clientID: "<YOUR_UAMI_CLIENT_ID>"
+      resourceGroup: <YOUR_RESOURCE_GROUP>
+      subscriptionID: <YOUR_SUBSCRIPTION_ID>
+      tenantID: "<YOUR_TENANT_ID>"
