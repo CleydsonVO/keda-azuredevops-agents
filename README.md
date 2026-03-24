@@ -1,205 +1,207 @@
-# KEDA — Azure DevOps Self-Hosted Agents no AKS
+# KEDA — Azure DevOps Self-Hosted Agents on AKS
 
-Configuração completa do [KEDA](https://keda.sh) para provisionamento de agentes self-hosted do Azure DevOps em Kubernetes (AKS), com autenticação via **Workload Identity** e compartilhamento de workspace via **Azure Files** — sem segredos armazenados no cluster.
+> 🇧🇷 [Leia em Português](README.pt-BR.md)
+
+Complete setup for running Azure DevOps self-hosted agents as Kubernetes Jobs on AKS, scaled on demand by [KEDA](https://keda.sh), authenticated via **Workload Identity** and sharing a workspace through **Azure Files** — no secrets stored in the cluster.
 
 ---
 
-## Sumário
+## Table of Contents
 
-- [Como funciona](#como-funciona)
+- [How it works](#how-it-works)
   - [ScaledJob vs ScaledObject](#scaledjob-vs-scaledobject)
-  - [Ciclo de vida de um agente](#ciclo-de-vida-de-um-agente)
-  - [Como o KEDA consulta o Azure DevOps](#como-o-keda-consulta-o-azure-devops)
-  - [Workload Identity — cadeia de autenticação](#workload-identity--cadeia-de-autenticação)
-  - [Token flow no start.sh](#token-flow-no-startsh)
-- [Estrutura do projeto](#estrutura-do-projeto)
-- [Imagem Docker](#imagem-docker)
-- [Scaling com KEDA](#scaling-com-keda)
+  - [Agent lifecycle](#agent-lifecycle)
+  - [How KEDA queries Azure DevOps](#how-keda-queries-azure-devops)
+  - [Workload Identity — authentication chain](#workload-identity--authentication-chain)
+  - [Token flow in start.sh](#token-flow-in-startsh)
+- [Project structure](#project-structure)
+- [Docker image](#docker-image)
+- [Scaling with KEDA](#scaling-with-keda)
 - [Azure Files](#azure-files)
-- [Pré-requisitos](#pré-requisitos)
+- [Prerequisites](#prerequisites)
 - [Deploy](#deploy)
-- [Pipeline CI](#pipeline-ci)
-- [Referências](#referências)
+- [CI Pipeline](#ci-pipeline)
+- [References](#references)
 
 ---
 
-## Como funciona
+## How it works
 
 ### ScaledJob vs ScaledObject
 
-O KEDA oferece dois recursos de scaling:
+KEDA provides two scaling resources:
 
-| Recurso | Escala | Ideal para |
+| Resource | Scales | Best for |
 |---|---|---|
-| `ScaledObject` | Deployment / StatefulSet | Serviços que ficam sempre de pé (APIs, workers contínuos) |
-| `ScaledJob` | Kubernetes Job | Tarefas pontuais que devem iniciar, executar e terminar |
+| `ScaledObject` | Deployment / StatefulSet | Long-running services (APIs, continuous workers) |
+| `ScaledJob` | Kubernetes Job | Short-lived tasks that start, run and terminate |
 
-Agentes do Azure DevOps são **cargas de trabalho pontuais**: cada agente processa exatamente um pipeline com a flag `--once` e encerra. O `ScaledJob` é o recurso correto porque ele cria um novo `Job` (e portanto um novo `Pod`) para cada unidade de trabalho na fila — sem reaproveitamento de estado entre execuções.
+Azure DevOps agents are **ephemeral workloads**: each agent processes exactly one pipeline with the `--once` flag and exits. `ScaledJob` is the right choice because it creates a new `Job` (and therefore a new `Pod`) for each work item in the queue — no state is shared between runs.
 
-> Documentação oficial: [KEDA — ScaledJob](https://keda.sh/docs/latest/concepts/scaling-jobs/)
+> Official docs: [KEDA — ScaledJob](https://keda.sh/docs/latest/concepts/scaling-jobs/)
 
 ---
 
-### Ciclo de vida de um agente
+### Agent lifecycle
 
 ```
 Azure DevOps
 ┌─────────────────────┐
 │  Pool: SelfHosted   │
-│  Fila: [P1][P2][P3] │  ← 3 pipelines enfileirados
+│  Queue: [P1][P2][P3]│  ← 3 pipelines queued
 └──────────┬──────────┘
-           │ KEDA polling (a cada 30s)
+           │ KEDA polling (every 30s)
            │ queueLength = 3
            ▼
 ┌─────────────────────┐
-│   KEDA ScaledJob    │  cria 3 Jobs simultaneamente
-│   (azure-pipelines  │  (respeitando maxReplicaCount)
+│   KEDA ScaledJob    │  creates 3 Jobs simultaneously
+│   (azure-pipelines  │  (capped by maxReplicaCount)
 │    scaler)          │
 └──────────┬──────────┘
            │
      ┌─────┴──────┐──────────┐
      ▼            ▼          ▼
   Job/Pod 1    Job/Pod 2  Job/Pod 3
-  processa P1  processa P2 processa P3
+  runs P1      runs P2    runs P3
      │            │          │
      └────────────┴──────────┘
-           todos terminam
+           all complete
            (status: Completed)
            │
            ▼
-    KEDA verifica fila novamente
-    queueLength = 0 → não cria novos Jobs
+    KEDA polls again
+    queueLength = 0 → no new Jobs created
 ```
 
-**Pontos-chave do ciclo:**
-- O KEDA não gerencia pods diretamente — ele cria `Jobs` do Kubernetes, e o Job cria o Pod.
-- Quando um Pod termina com sucesso, o Job é marcado como `Completed`. O KEDA mantém um histórico configurável (`successfulJobsHistoryLimit`).
-- Se o Pod falha, o Job pode tentar novamente conforme `restartPolicy: OnFailure`.
-- O parâmetro `targetPipelinesQueueLength: "1"` significa: *para cada 1 pipeline na fila, crie 1 agente*. Com 5 na fila e `maxReplicaCount: 10`, o KEDA cria 5 Jobs.
+**Key points:**
+- KEDA does not manage pods directly — it creates Kubernetes `Jobs`, which in turn create Pods.
+- When a Pod completes successfully, its Job is marked `Completed`. KEDA keeps a configurable history (`successfulJobsHistoryLimit`).
+- If a Pod fails, the Job may retry according to `restartPolicy: OnFailure`.
+- `targetPipelinesQueueLength: "1"` means: *create 1 agent per pipeline in the queue*. With 5 queued and `maxReplicaCount: 10`, KEDA creates 5 Jobs.
 
 ---
 
-### Como o KEDA consulta o Azure DevOps
+### How KEDA queries Azure DevOps
 
-O scaler `azure-pipelines` do KEDA usa a [API REST do Azure DevOps](https://learn.microsoft.com/en-us/rest/api/azure/devops/distributedtask/agents/list) para verificar quantos jobs estão aguardando no pool:
+The `azure-pipelines` scaler calls the [Azure DevOps REST API](https://learn.microsoft.com/en-us/rest/api/azure/devops/distributedtask/agents/list) to check how many jobs are waiting in the pool:
 
 ```
 GET https://dev.azure.com/{org}/_apis/distributedtask/pools/{poolId}/jobrequests
 ```
 
-O KEDA faz essa chamada a cada `pollingInterval` segundos e calcula:
+KEDA makes this call every `pollingInterval` seconds and computes:
 
 ```
 desiredReplicas = ceil(queueLength / targetPipelinesQueueLength)
 ```
 
-A autenticação nessa chamada usa o `TriggerAuthentication`, que injeta o token da UAMI via Workload Identity — sem PAT ou senha armazenada.
+Authentication for this call uses the `TriggerAuthentication`, which provides a UAMI token via Workload Identity — no PAT or password stored in the cluster.
 
-> Documentação oficial: [KEDA Scaler — Azure Pipelines](https://keda.sh/docs/latest/scalers/azure-pipelines/)
+> Official docs: [KEDA Scaler — Azure Pipelines](https://keda.sh/docs/latest/scalers/azure-pipelines/)
 
 ---
 
-### Workload Identity — cadeia de autenticação
+### Workload Identity — authentication chain
 
-O Workload Identity elimina a necessidade de secrets no cluster usando federação de identidade via OIDC:
+Workload Identity eliminates the need for secrets in the cluster by using OIDC identity federation:
 
 ```
 AKS (OIDC Issuer)
 │
-│  emite ServiceAccount token assinado
-│  montado em: $AZURE_FEDERATED_TOKEN_FILE
+│  issues a signed ServiceAccount token
+│  mounted at: $AZURE_FEDERATED_TOKEN_FILE
 ▼
-Azure AD (Entra ID)
+Microsoft Entra ID
 │
-│  valida o token via OIDC federation
-│  (issuer URL do AKS + subject = namespace/serviceaccount)
-│  retorna access token da UAMI
+│  validates the token via OIDC federation
+│  (AKS issuer URL + subject = namespace/serviceaccount)
+│  returns an access token for the UAMI
 ▼
 UAMI (User-Assigned Managed Identity)
 │
-├── acessa Azure DevOps API  (usado pelo KEDA no TriggerAuthentication)
-├── acessa Azure DevOps Agent Pool  (usado pelo agente no start.sh)
-└── monta Azure Files share  (usado pelo CSI Driver no PersistentVolume)
+├── accesses Azure DevOps API        (used by KEDA via TriggerAuthentication)
+├── authenticates the agent pool     (used by the agent in start.sh)
+└── mounts Azure Files share         (used by the CSI Driver in the PersistentVolume)
 ```
 
-**Como o vínculo é criado:**
+**How the binding is created:**
 
-1. A UAMI é criada no Azure com um **Federated Credential** apontando para:
-   - Issuer: URL do OIDC do cluster AKS
+1. The UAMI is created in Azure with a **Federated Credential** pointing to:
+   - Issuer: OIDC URL of the AKS cluster
    - Subject: `system:serviceaccount:<namespace>:<serviceaccount-name>`
 
-2. O `ServiceAccount` do Kubernetes recebe a anotação `azure.workload.identity/client-id` com o Client ID da UAMI.
+2. The Kubernetes `ServiceAccount` gets the annotation `azure.workload.identity/client-id` with the UAMI's Client ID.
 
-3. O Pod usa a label `azure.workload.identity/use: "true"` — o webhook do Workload Identity injeta automaticamente as variáveis `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` e `AZURE_FEDERATED_TOKEN_FILE`.
+3. The Pod uses the label `azure.workload.identity/use: "true"` — the Workload Identity webhook automatically injects `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`.
 
-> Documentação oficial: [AKS Workload Identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview)
+> Official docs: [AKS Workload Identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview)
 
 ---
 
-### Token flow no start.sh
+### Token flow in start.sh
 
-O script `start.sh` implementa três formas de obter o token de acesso ao Azure DevOps, em ordem de prioridade:
+The `start.sh` script implements three ways to obtain an Azure DevOps access token, in priority order:
 
 ```
 start.sh
 │
-├─ AZURE_FEDERATED_TOKEN_FILE presente?
-│   └─ SIM → az login --federated-token (Workload Identity)
+├─ AZURE_FEDERATED_TOKEN_FILE present?
+│   └─ YES → az login --federated-token  (Workload Identity)
 │              az account get-access-token --resource 499b84ac-...
-│              → AZP_TOKEN = Bearer token do Azure DevOps
+│              → AZP_TOKEN = Azure DevOps Bearer token
 │
-├─ AZP_CLIENTID presente?
-│   └─ SIM → az login --service-principal
+├─ AZP_CLIENTID present?
+│   └─ YES → az login --service-principal
 │              az account get-access-token
 │              → AZP_TOKEN = Bearer token
 │
-└─ Nenhum dos dois?
-    └─ Usa AZP_TOKEN diretamente (PAT)
+└─ Neither?
+    └─ Uses AZP_TOKEN directly (PAT)
 ```
 
-O resource ID `499b84ac-1321-427f-aa17-267ca6975798` é o identificador global da aplicação Azure DevOps no Microsoft Entra ID — o mesmo em todas as regiões e tenants. O token obtido é usado tanto para registrar o agente (`config.sh`) quanto para desregistrá-lo no `cleanup()` ao final do job.
+The resource ID `499b84ac-1321-427f-aa17-267ca6975798` is the global identifier for the Azure DevOps application in Microsoft Entra ID — the same across all regions and tenants. The token obtained is used both to register the agent (`config.sh`) and to deregister it in `cleanup()` at the end of the job.
 
 ---
 
-## Estrutura do projeto
+## Project structure
 
 ```
 keda-azuredevops-agents/
 ├── azure-devops-agent-linux/
 │   ├── Docker/
-│   │   ├── Dockerfile                           # Imagem do agente (Ubuntu 24.04 + toolchain)
-│   │   └── start.sh                             # Script de inicialização e autenticação
-│   ├── azure-devops-config-linux.yaml           # ConfigMap com a URL da organização
+│   │   ├── Dockerfile                           # Agent image (Ubuntu 24.04 + toolchain)
+│   │   └── start.sh                             # Startup and authentication script
+│   ├── azure-devops-config-linux.yaml           # ConfigMap with the organization URL
 │   ├── azure-devops-agent-scaler-job-linux.yaml # KEDA ScaledJob
 │   ├── keda-azure-devops-auth-linux.yaml        # TriggerAuthentication (Workload Identity)
-│   ├── serviceaccount-linux.yaml                # ServiceAccount com anotação UAMI
+│   ├── serviceaccount-linux.yaml                # ServiceAccount with UAMI annotation
 │   ├── roles.yaml                               # ClusterRoleBinding
 │   ├── pv-agent-workspace.yaml                  # PersistentVolume (Azure Files)
 │   └── pvc-agent-workspace.yaml                 # PersistentVolumeClaim
 └── pipeline/
-    └── azure-pipelines.yml                      # Pipeline CI (build/push + rollout opcional)
+    └── azure-pipelines.yml                      # CI pipeline (build/push + optional rollout)
 ```
 
 ---
 
-## Imagem Docker
+## Docker image
 
 **Base:** `ubuntu:24.04`
 
-**Toolchain instalada:**
+**Installed toolchain:**
 
-| Ferramenta | Uso |
+| Tool | Purpose |
 |---|---|
-| Azure CLI + extensão `azure-devops` | Interação com Azure e Azure DevOps API |
-| .NET SDK 8 | Build de aplicações .NET |
-| Node.js 20 LTS + npm | Build de projetos JavaScript/TypeScript |
-| Docker CLI | Build e push de imagens dentro do pipeline |
-| Terraform (latest) | Provisionamento de infraestrutura como código |
-| Checkov | Análise estática de segurança em IaC (Terraform, ARM, K8s) |
-| Ansible | Automação de configuração e provisionamento |
-| Python 3 + requests, pytest, pylint | Scripts, testes e base para Checkov/Ansible |
+| Azure CLI + `azure-devops` extension | Azure and Azure DevOps API interaction |
+| .NET SDK 8 | Build .NET applications |
+| Node.js 20 LTS + npm | Build JavaScript/TypeScript projects |
+| Docker CLI | Build and push container images inside pipelines |
+| Terraform (latest) | Infrastructure as Code provisioning |
+| Checkov | Static security analysis for IaC (Terraform, ARM, K8s) |
+| Ansible | Configuration management and provisioning automation |
+| Python 3 + requests, pytest, pylint | Scripts, tests and base runtime for Checkov/Ansible |
 
-### Build local
+### Local build
 
 ```bash
 docker build -t azdevops-agent ./azure-devops-agent-linux/Docker/
@@ -207,72 +209,72 @@ docker build -t azdevops-agent ./azure-devops-agent-linux/Docker/
 
 ---
 
-## Scaling com KEDA
+## Scaling with KEDA
 
-O `ScaledJob` monitora o comprimento da fila do pool `SelfHosted-Linux-Pool` e cria Jobs conforme a demanda.
+The `ScaledJob` monitors the queue length of the `SelfHosted-Linux-Pool` pool and creates Jobs on demand.
 
-**Parâmetros relevantes:**
+**Key parameters:**
 
 ```yaml
-pollingInterval: 30                    # verifica a fila a cada 30 segundos
-targetPipelinesQueueLength: "1"        # cria 1 agente por pipeline enfileirado
-minReplicaCount: 1                     # mantém ao menos 1 agente disponível
-maxReplicaCount: 10                    # limite de agentes simultâneos
-successfulJobsHistoryLimit: 5          # Jobs concluídos mantidos para histórico
-failedJobsHistoryLimit: 5              # Jobs falhos mantidos para diagnóstico
+pollingInterval: 30                    # checks the queue every 30 seconds
+targetPipelinesQueueLength: "1"        # creates 1 agent per queued pipeline
+minReplicaCount: 1                     # keeps at least 1 agent available
+maxReplicaCount: 10                    # maximum number of concurrent agents
+successfulJobsHistoryLimit: 5          # completed Jobs retained for history
+failedJobsHistoryLimit: 5              # failed Jobs retained for diagnostics
 ```
 
-**Comportamento:**
-- Fila com 0 jobs → KEDA não cria novos Jobs (se `minReplicaCount: 0`, nenhum pod roda)
-- Fila com 3 jobs → KEDA cria 3 Jobs em paralelo
-- Cada pod executa `--once`: processa 1 pipeline e termina, liberando recursos
+**Behavior:**
+- Queue with 0 jobs → KEDA creates no new Jobs (with `minReplicaCount: 0`, no pods run at all)
+- Queue with 3 jobs → KEDA creates 3 Jobs in parallel
+- Each pod runs `--once`: processes 1 pipeline and terminates, freeing resources
 
-### Variáveis de ambiente do agente
+### Agent environment variables
 
-| Variável | Descrição |
+| Variable | Description |
 |---|---|
-| `AZP_URL` | URL da organização Azure DevOps (**obrigatório**) |
-| `AZP_POOL` | Nome do pool de agentes |
-| `AZP_AGENT_NAME` | Nome do agente (padrão: hostname do pod) |
-| `AZP_WORK` | Diretório de trabalho do agente |
-| `AZURE_CLIENT_ID` | Client ID da UAMI — injetado pelo webhook de Workload Identity |
-| `AZURE_TENANT_ID` | Tenant ID — injetado pelo webhook de Workload Identity |
-| `AZURE_FEDERATED_TOKEN_FILE` | Caminho do token OIDC — injetado pelo webhook de Workload Identity |
-| `AZP_TOKEN` | PAT para autenticação direta (fallback) |
+| `AZP_URL` | Azure DevOps organization URL (**required**) |
+| `AZP_POOL` | Agent pool name |
+| `AZP_AGENT_NAME` | Agent name (defaults to pod hostname) |
+| `AZP_WORK` | Agent working directory |
+| `AZURE_CLIENT_ID` | UAMI Client ID — injected by the Workload Identity webhook |
+| `AZURE_TENANT_ID` | Tenant ID — injected by the Workload Identity webhook |
+| `AZURE_FEDERATED_TOKEN_FILE` | OIDC token path — injected by the Workload Identity webhook |
+| `AZP_TOKEN` | PAT for direct authentication (fallback) |
 
 ---
 
 ## Azure Files
 
-O Azure Files share é montado em `/mnt/agent-workspace` em cada agente via CSI Driver. O driver autentica na Storage Account usando a UAMI — sem connection strings ou chaves de acesso no cluster.
+The Azure Files share is mounted at `/mnt/agent-workspace` in each agent via the CSI Driver. The driver authenticates to the Storage Account using the UAMI — no connection strings or access keys in the cluster.
 
-| Parâmetro | Valor |
+| Parameter | Value |
 |---|---|
-| Driver CSI | `file.csi.azure.com` |
-| Capacidade | 50Gi |
-| Acesso | ReadWriteMany |
-| Autenticação | UAMI via `clientID` no `volumeAttributes` |
+| CSI Driver | `file.csi.azure.com` |
+| Capacity | 50Gi |
+| Access mode | ReadWriteMany |
+| Authentication | UAMI via `clientID` in `volumeAttributes` |
 
-O `ReadWriteMany` permite que múltiplos agentes (Pods) montem o mesmo share simultaneamente, útil para compartilhar artefatos entre pipelines que rodam em paralelo.
+`ReadWriteMany` allows multiple agents (Pods) to mount the same share simultaneously, useful for sharing artifacts between pipelines running in parallel.
 
-> Documentação oficial: [Azure Files CSI Driver](https://learn.microsoft.com/en-us/azure/aks/azure-files-csi)
+> Official docs: [Azure Files CSI Driver](https://learn.microsoft.com/en-us/azure/aks/azure-files-csi)
 
 ---
 
-## Pré-requisitos
+## Prerequisites
 
-- Cluster AKS com **KEDA** instalado:
+- AKS cluster with **KEDA** installed:
   ```bash
   helm repo add kedacore https://kedacore.github.io/charts
   helm install keda kedacore/keda --namespace keda --create-namespace
   ```
-- **Workload Identity** e **OIDC Issuer** habilitados no cluster:
+- **Workload Identity** and **OIDC Issuer** enabled on the cluster:
   ```bash
   az aks update --enable-workload-identity --enable-oidc-issuer \
     --resource-group <rg> --name <cluster>
   ```
-- **CSI Driver para Azure Files** instalado (habilitado por padrão em clusters AKS recentes)
-- UAMI criada e federada com o ServiceAccount do Kubernetes:
+- **Azure Files CSI Driver** installed (enabled by default on recent AKS clusters)
+- UAMI created and federated with the Kubernetes ServiceAccount:
   ```bash
   az identity federated-credential create \
     --name fed-devops-agent \
@@ -281,34 +283,34 @@ O `ReadWriteMany` permite que múltiplos agentes (Pods) montem o mesmo share sim
     --issuer $(az aks show --query oidcIssuerProfile.issuerUrl -o tsv ...) \
     --subject "system:serviceaccount:devops-agents:devops-agent-sa"
   ```
-- UAMI adicionada como membro do pool no Azure DevOps com permissão de leitura da fila
-- Namespace criado: `kubectl create namespace devops-agents`
+- UAMI added as a member of the Azure DevOps agent pool with queue read permission
+- Namespace created: `kubectl create namespace devops-agents`
 
 ---
 
 ## Deploy
 
-### 1. Preencha os placeholders
+### 1. Fill in the placeholders
 
-Substitua os valores antes de aplicar os manifests:
+Replace all placeholder values before applying the manifests:
 
-| Placeholder | Descrição |
+| Placeholder | Description |
 |---|---|
-| `<YOUR_ORG>` | Nome da organização no Azure DevOps |
-| `<YOUR_ACR>` | Nome do Azure Container Registry (sem `.azurecr.io`) |
-| `<YOUR_UAMI_CLIENT_ID>` | Client ID da User-Assigned Managed Identity |
-| `<YOUR_STORAGE_ACCOUNT>` | Nome da Storage Account com o Azure Files share |
-| `<YOUR_RESOURCE_GROUP>` | Resource Group da Storage Account |
-| `<YOUR_SUBSCRIPTION_ID>` | ID da subscription Azure |
-| `<YOUR_TENANT_ID>` | ID do tenant Azure AD |
-| `<YOUR_AAD_USER>@<YOUR_DOMAIN>` | Usuário AAD para o ClusterRoleBinding |
-| `<YOUR_SERVICE_CONNECTION>` | Service Connection do Azure DevOps |
-| `<YOUR_VARIABLE_GROUP>` | Variable Group com variáveis de ambiente |
+| `<YOUR_ORG>` | Azure DevOps organization name |
+| `<YOUR_ACR>` | Azure Container Registry name (without `.azurecr.io`) |
+| `<YOUR_UAMI_CLIENT_ID>` | User-Assigned Managed Identity Client ID |
+| `<YOUR_STORAGE_ACCOUNT>` | Storage Account name hosting the Azure Files share |
+| `<YOUR_RESOURCE_GROUP>` | Storage Account resource group |
+| `<YOUR_SUBSCRIPTION_ID>` | Azure subscription ID |
+| `<YOUR_TENANT_ID>` | Azure AD tenant ID |
+| `<YOUR_AAD_USER>@<YOUR_DOMAIN>` | AAD user for the ClusterRoleBinding |
+| `<YOUR_SERVICE_CONNECTION>` | Azure DevOps service connection name |
+| `<YOUR_VARIABLE_GROUP>` | Azure DevOps variable group name |
 
-### 2. Aplicar manifestos
+### 2. Apply manifests
 
 ```bash
-# Ordem recomendada: identidade → RBAC → config → KEDA auth → storage → ScaledJob
+# Recommended order: identity → RBAC → config → KEDA auth → storage → ScaledJob
 kubectl apply -f azure-devops-agent-linux/serviceaccount-linux.yaml
 kubectl apply -f azure-devops-agent-linux/roles.yaml
 kubectl apply -f azure-devops-agent-linux/azure-devops-config-linux.yaml
@@ -318,51 +320,51 @@ kubectl apply -f azure-devops-agent-linux/pvc-agent-workspace.yaml
 kubectl apply -f azure-devops-agent-linux/azure-devops-agent-scaler-job-linux.yaml
 ```
 
-### 3. Verificar estado
+### 3. Verify state
 
 ```bash
-# Verifica o ScaledJob e seu estado de scaling
+# Check the ScaledJob and its scaling status
 kubectl get scaledjob -n devops-agents
 kubectl describe scaledjob azdevops-scaledjob -n devops-agents
 
-# Jobs e Pods criados pelo KEDA
+# Jobs and Pods created by KEDA
 kubectl get jobs,pods -n devops-agents
 
-# Logs de um agente em execução
+# Logs from a running agent
 kubectl logs -n devops-agents <pod-name> -f
 
-# Eventos do namespace (útil para diagnosticar falhas)
+# Namespace events (useful for diagnosing failures)
 kubectl get events -n devops-agents --sort-by=.lastTimestamp
 ```
 
 ---
 
-## Pipeline CI
+## CI Pipeline
 
-O `pipeline/azure-pipelines.yml` faz **build e push** da imagem para o ACR usando `$(Build.BuildId)` como tag, garantindo rastreabilidade entre builds e deploys.
+The `pipeline/azure-pipelines.yml` **builds and pushes** the image to ACR using `$(Build.BuildId)` as the tag, ensuring traceability between builds and deployments.
 
-**Parâmetro `substituirPods`:**
-- `false` (padrão): apenas build e push da nova imagem
-- `true`: após o push, deleta os Jobs/Pods dos agentes existentes (exceto o que está executando este pipeline). O KEDA detecta a fila ainda ativa e recria os agentes com a nova imagem em até 30s. O agente atual encerra naturalmente ao final do job.
+**`rolloutAgents` parameter:**
+- `false` (default): build and push only
+- `true`: after the push, deletes existing agent Jobs/Pods (except the one running this pipeline). KEDA detects the active queue and recreates the agents with the new image within 30s. The current agent exits naturally at the end of the job.
 
-### Variáveis esperadas no Variable Group
+### Expected Variable Group variables
 
-| Variável | Descrição |
+| Variable | Description |
 |---|---|
-| `CONTAINER_REGISTRY_NAME` | Nome do ACR (sem `.azurecr.io`) |
-| `AKS_RESOURCE_GROUP` | Resource Group do cluster AKS |
-| `AKS_CLUSTER_NAME` | Nome do cluster AKS |
-| `AKS_NAMESPACE_LINUX` | Namespace dos agentes (`devops-agents`) |
+| `CONTAINER_REGISTRY_NAME` | ACR name (without `.azurecr.io`) |
+| `AKS_RESOURCE_GROUP` | AKS cluster resource group |
+| `AKS_CLUSTER_NAME` | AKS cluster name |
+| `AKS_NAMESPACE_LINUX` | Agent namespace (`devops-agents`) |
 
 ---
 
-## Referências
+## References
 
-| Recurso | Link |
+| Resource | Link |
 |---|---|
-| KEDA — Conceitos gerais | https://keda.sh/docs/latest/concepts/ |
+| KEDA — General concepts | https://keda.sh/docs/latest/concepts/ |
 | KEDA — ScaledJob | https://keda.sh/docs/latest/concepts/scaling-jobs/ |
-| KEDA — Scaler Azure Pipelines | https://keda.sh/docs/latest/scalers/azure-pipelines/ |
+| KEDA — Azure Pipelines scaler | https://keda.sh/docs/latest/scalers/azure-pipelines/ |
 | KEDA — TriggerAuthentication | https://keda.sh/docs/latest/concepts/authentication/ |
 | AKS — Workload Identity | https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview |
 | AKS — Azure Files CSI Driver | https://learn.microsoft.com/en-us/azure/aks/azure-files-csi |
@@ -372,6 +374,6 @@ O `pipeline/azure-pipelines.yml` faz **build e push** da imagem para o ACR usand
 
 ---
 
-## Licença
+## License
 
 MIT

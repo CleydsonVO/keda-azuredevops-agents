@@ -63,7 +63,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-# ── Docker CLI (sem daemon — usa socket do host ou Docker-in-Docker) ──────────
+# ── Docker CLI (no daemon — uses host socket or Docker-in-Docker) ─────────────
 RUN install -m 0755 -d /etc/apt/keyrings && \
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
         -o /etc/apt/keyrings/docker.asc && \
